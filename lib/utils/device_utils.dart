@@ -11,6 +11,8 @@ abstract final class DeviceUtils {
 
   static final isChromeOS = Platform.isAndroid && AndroidHelper.isChromeOS;
 
+  static bool get isFoldable => Platform.isAndroid && AndroidHelper.isFoldable;
+
   static bool get isTablet {
     return size.shortestSide >= 600;
   }
