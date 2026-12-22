@@ -46,6 +46,7 @@ import 'package:PiliPlus/pages/video/introduction/ugc/widgets/season.dart'
     as ugc;
 import 'package:PiliPlus/pages/video/member/controller.dart';
 import 'package:PiliPlus/pages/video/member/view.dart';
+import 'package:PiliPlus/pages/video/models/fold_layout.dart';
 import 'package:PiliPlus/pages/video/related/view.dart';
 import 'package:PiliPlus/pages/video/reply/controller.dart';
 import 'package:PiliPlus/pages/video/reply/view.dart';
@@ -70,6 +71,7 @@ import 'package:PiliPlus/services/shutdown_timer_service.dart'
     show shutdownTimerService;
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/bindings.g.dart';
+import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/extension/scroll_controller_ext.dart';
 import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
@@ -130,6 +132,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   // 整体在移动，相对页面根的矩形 == 页面落定后的全局矩形
   final _pageRootKey = GlobalKey();
   final _paneResizerKey = GlobalKey<VideoPaneResizerState>();
+  FoldVideoLayout _activeFoldLayout = FoldVideoLayout.none;
+  bool _foldLayoutActive = false;
 
   bool get _isPageRatioEnabled => _isPageOwner && isShowing && !isFullScreen &&
       !videoDetailController.plPlayerController.isPipMode;
@@ -189,7 +193,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
   bool get _shouldShowSeasonPanel {
     if (videoDetailController.isFileSource ||
-        isPortrait ||
+        (isPortrait && !_foldLayoutActive) ||
         !videoDetailController.plPlayerController.horizontalSeasonPanel) {
       return false;
     }
@@ -1491,6 +1495,221 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     );
   }
 
+  FoldVideoLayoutResult _resolveFoldLayout() => resolveFoldVideoLayout(
+    size: Size(maxWidth, maxHeight),
+    displayFeatures: MediaQuery.displayFeaturesOf(context),
+    isAndroid: Platform.isAndroid,
+    isFoldable: DeviceUtils.isFoldable,
+    isFullScreen: isFullScreen,
+    isPipMode: videoDetailController.plPlayerController.isPipMode,
+  );
+
+  void _scheduleFoldCommentDefault(FoldVideoLayout layout, int replyIndex) {
+    if (_activeFoldLayout == layout) return;
+    _activeFoldLayout = layout;
+    if (layout == FoldVideoLayout.none || !videoDetailController.showReply) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _activeFoldLayout != layout) return;
+      final tabController = videoDetailController.tabCtr;
+      if (tabController.length == 0) return;
+      final index = replyIndex.clamp(0, tabController.length - 1);
+      if (tabController.index != index) {
+        tabController.animateTo(index);
+      }
+    });
+  }
+
+  Widget _buildFoldSecondaryPane({
+    required FoldVideoLayout layout,
+    required double width,
+    required double height,
+    required bool includeIntro,
+  }) {
+    final showSeason = _shouldShowSeasonPanel;
+    final showIntroTab =
+        includeIntro ||
+        videoDetailController.isFileSource ||
+        (videoDetailController.isUgc && videoDetailController.showRelatedVideo);
+    final replyIndex = showIntroTab ? 1 : 0;
+    final seasonIndex =
+        (showIntroTab ? 1 : 0) + (videoDetailController.showReply ? 1 : 0);
+    _scheduleFoldCommentDefault(layout, replyIndex);
+
+    return SizedBox(
+      width: width,
+      height: height,
+      child: MiniScaffold(
+        key: _ownedKey(videoDetailController.childKey),
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            buildTabBar(
+              introText: includeIntro ? null : '相关视频',
+              showIntro: showIntroTab,
+            ),
+            Expanded(
+              child: wrapTabContent(
+                tabBarView(
+                  controller: videoDetailController.tabCtr,
+                  children: [
+                    if (showIntroTab)
+                      if (videoDetailController.isFileSource)
+                        localIntroPanel()
+                      else if (includeIntro)
+                        videoIntro(width: width, height: height)
+                      else
+                        KeepAliveWrapper(
+                          child: CustomScrollView(
+                            key: const PageStorageKey(CommonIntroController),
+                            controller:
+                                videoDetailController.effectiveIntroScrollCtr,
+                            slivers: [
+                              RelatedVideoPanel(
+                                key: videoRelatedKey,
+                                heroTag: heroTag,
+                              ),
+                            ],
+                          ),
+                        ),
+                    if (videoDetailController.showReply) videoReplyPanel(),
+                    if (showSeason) seasonPanel,
+                  ],
+                ),
+                seasonIndex: showSeason ? seasonIndex : null,
+                resolveCtr: () {
+                  final index = videoDetailController.tabCtr.index;
+                  if (showIntroTab && index == 0) {
+                    return videoDetailController.effectiveIntroScrollCtr;
+                  }
+                  if (videoDetailController.showReply && index == replyIndex) {
+                    return _videoReplyController.scrollController;
+                  }
+                  return showSeason && index == seasonIndex
+                      ? _seasonScrollCtr()
+                      : null;
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFoldSideBySide(FoldVideoLayoutResult result) {
+    final availableWidth = max(0.0, maxWidth - padding.horizontal);
+    final availableHeight = max(0.0, maxHeight - padding.top);
+    final primaryWidth = result.isHalfOpened
+        ? (result.primaryExtent - padding.left).clamp(0.0, availableWidth)
+        : availableWidth / 2;
+    final secondaryOffset = result.isHalfOpened
+        ? (result.secondaryOffset - padding.left).clamp(
+            primaryWidth,
+            availableWidth,
+          )
+        : primaryWidth;
+    final secondaryWidth = max(0.0, availableWidth - secondaryOffset);
+    final videoHeight = min(
+      videoDetailController.isVertical.value
+          ? availableHeight * 0.72
+          : primaryWidth / Style.aspectRatio16x9,
+      availableHeight * 0.72,
+    );
+    final introHeight = max(0.0, availableHeight - videoHeight);
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: primaryWidth,
+          height: availableHeight,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: primaryWidth,
+                height: videoHeight,
+                child: videoPlayer(width: primaryWidth, height: videoHeight),
+              ),
+              if (!videoDetailController.isFileSource && introHeight > 0)
+                SizedBox(
+                  width: primaryWidth,
+                  height: introHeight,
+                  child: videoIntro(
+                    width: primaryWidth,
+                    height: introHeight,
+                    needRelated: false,
+                    needCtr: false,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        SizedBox(width: secondaryOffset - primaryWidth),
+        _buildFoldSecondaryPane(
+          layout: result.layout,
+          width: secondaryWidth,
+          height: availableHeight,
+          includeIntro: false,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFoldTopBottom(FoldVideoLayoutResult result) {
+    final availableWidth = max(0.0, maxWidth - padding.horizontal);
+    final availableHeight = max(0.0, maxHeight - padding.top);
+    final primaryHeight = (result.primaryExtent - padding.top).clamp(
+      0.0,
+      availableHeight,
+    );
+    final secondaryOffset = (result.secondaryOffset - padding.top).clamp(
+      primaryHeight,
+      availableHeight,
+    );
+    final secondaryHeight = max(0.0, availableHeight - secondaryOffset);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: availableWidth,
+          height: primaryHeight,
+          child: videoPlayer(width: availableWidth, height: primaryHeight),
+        ),
+        SizedBox(height: secondaryOffset - primaryHeight),
+        _buildFoldSecondaryPane(
+          layout: result.layout,
+          width: availableWidth,
+          height: secondaryHeight,
+          includeIntro: true,
+        ),
+      ],
+    );
+  }
+
+  Widget childWhenFoldable(FoldVideoLayoutResult result) => Obx(() {
+    if (isFullScreen) {
+      return childWhenDisabledLandscape;
+    }
+    return SimpleScaffold(
+      appBar: removeAppBar(false)
+          ? null
+          : SimpleAppBar(
+              height: padding.top,
+              brightness: colorScheme.brightness,
+            ),
+      body: Padding(
+        padding: padding.copyWith(top: 0, bottom: 0),
+        child: result.layout == FoldVideoLayout.topBottom
+            ? _buildFoldTopBottom(result)
+            : _buildFoldSideBySide(result),
+      ),
+    );
+  });
+
   Widget get childWhenDisabledLandscape => Obx(
     () {
       final isFullScreen = this.isFullScreen;
@@ -2065,9 +2284,19 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
   @override
   Widget build(BuildContext context) {
+    final foldLayout = videoDetailController.showReply
+        ? _resolveFoldLayout()
+        : FoldVideoLayoutResult.none;
+    _foldLayoutActive = foldLayout.isActive;
+    if (!foldLayout.isActive) {
+      _activeFoldLayout = FoldVideoLayout.none;
+    }
+
     Widget child;
     if (videoDetailController.plPlayerController.isPipMode) {
       child = plPlayer(width: maxWidth, height: maxHeight, isPipMode: true);
+    } else if (foldLayout.isActive) {
+      child = childWhenFoldable(foldLayout);
     } else if (!videoDetailController.horizontalScreen) {
       child = childWhenDisabled;
     } else if (maxWidth / maxHeight >= kScreenRatio) {
@@ -2106,13 +2335,16 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   Widget wrapTabContent(
     Widget child, {
     required ScrollController? Function() resolveCtr,
+    int? seasonIndex,
   }) {
     return KeyboardScrollable(
       controller: resolveCtr,
       position: () {
         final index = videoDetailController.tabCtr.index;
         if (_shouldShowSeasonPanel &&
-            index == (videoDetailController.showReply ? 2 : 1)) {
+            index ==
+                (seasonIndex ??
+                    (videoDetailController.showReply ? 2 : 1))) {
           return seasonEpisodeKey.currentState?.activeScrollPosition;
         }
         final controller = resolveCtr();
